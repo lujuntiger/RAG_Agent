@@ -1,0 +1,688 @@
+开发一个使用 MCP (Model Context Protocol) 的多代理系统，能够协作完成文章写作任务。
+核心功能要求
+输入：用户问题（如"帮我写一篇关于 AI Agent 的文章"）
+输出：完成的文章文档和执行过程记录
+
+系统架构
+系统需要包含以下四个代理，按顺序协作：
+
+1. 研究代理 (Research Agent)
+使用搜索工具收集相关信息
+输出结构化的研究资料
+
+2. 撰写代理 (Writing Agent)
+基于研究结果生成文章初稿
+支持调整文章风格和长度
+
+3. 审核代理 (Review Agent)
+检查内容质量和逻辑一致性
+提供修改建议
+
+4. 润色代理 (Polishing Agent)
+优化语言表达和文章结构
+确保风格一致性
+
+同时，要实现基于 MCP 上下文的自动重试：当代理执行失败时，系统保留完整上下文并尝试替代方案
+设置三级重试策略：
+一级：相同代理重新执行（最多 2 次）
+二级：切换至备用代理执行（如审核失败转由高级审核代理处理）
+三级：向用户请求补充信息
+所有重试过程需记录在最终文档的"异常处理日志"部分
+
+技术实现要求：
+可以使用现有的 MCP 库
+代理间通过结构化消息进行通信
+终端实时展示协作过程
+
+生成: 示例输出文档（展示完整代理协作过程与最终成果）
+
+import asyncio
+import json
+import logging
+from datetime import datetime
+from typing import Dict, Any, List, Optional
+from dataclasses import dataclass, field
+from enum import Enum
+import time
+import random
+
+# 配置日志
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+# 定义Agent类别 
+class AgentType(Enum):
+    RESEARCH = "research"   # 研究代理 (Research Agent)
+    WRITING = "writing"     # 撰写代理 (Writing Agent)
+    REVIEW = "review"       # 审核代理 (Review Agent)
+    POLISHING = "polishing" # 润色代理 (Polishing Agent)
+
+# 定义重试级别
+class RetryLevel(Enum):
+    LEVEL_1 = "level_1"  # 同一代理重试
+    LEVEL_2 = "level_2"  # 切换代理
+    LEVEL_3 = "level_3"  # 请求用户补充
+
+@dataclass
+# 代理间通信的消息结构
+class AgentMessage:
+    sender: str    # 发送者
+    receiver: str  # 接受者
+    content: Dict[str, Any] # 内容，其中key要么是发送者(sender)，要么是接受者(receiver)
+    timestamp: str = field(default_factory=lambda: datetime.now().isoformat()) # 时间戳
+    message_type: str = "info" # 消息类型  
+
+@dataclass
+# 代理执行结果
+class AgentResult:
+    success: bool         # 执行成功或者失败
+    data: Dict[str, Any]  # 携带数据
+    error: Optional[str] = None  # 错误类型
+    retry_attempts: int = 0      # 重试次数
+    agent_type: AgentType = None # 发送消息的Agent类型，也就是研究代理、撰写代理、审核代理、备用审核代理中的一种类型 
+ 
+@dataclass
+# 协作日志记录
+class CollaborationLog:
+    task_id: str   # 任务id 
+    steps: List[Dict[str, Any]] = field(default_factory=list)  # 协作执行步骤
+    error_log: List[Dict[str, Any]] = field(default_factory=list) # 出错日志
+    timestamp: str = field(default_factory=lambda: datetime.now().isoformat()) # 
+
+# 模拟MCP搜索工具
+class MCPSearchTool:    
+    def __init__(self):
+        self.search_results = {
+            "AI Agent": [
+                "AI Agent是人工智能领域的重要概念，指能够感知环境、做出决策并执行行动的智能实体。",
+                "现代AI Agent通常具备学习能力、推理能力和规划能力。",
+                "AI Agent在游戏、机器人控制、自动化等领域有广泛应用。",
+                "著名的研究包括DeepMind的AlphaGo、OpenAI的GPT系列模型等。"
+            ],
+            "机器学习": [
+                "机器学习是AI的一个分支，通过算法让计算机从数据中学习模式。",
+                "监督学习、无监督学习和强化学习是三种主要的学习范式。",
+                "深度学习是机器学习的重要发展方向，基于神经网络模型。"
+            ]
+        }
+    
+    # 执行搜索功能
+    async def search(self, query: str) -> List[str]:
+        await asyncio.sleep(random.uniform(0.5, 1.5))  # 模拟网络延迟
+        return self.search_results.get(query, [f"未找到关于'{query}'的信息"])
+
+# 研究代理
+class ResearchAgent:    
+    def __init__(self, agent_id: str = "research_agent_1"):
+        self.agent_id = agent_id
+        self.search_tool = MCPSearchTool()
+    
+    # 执行函数
+    async def execute(self, task_description: str, retry_count: int = 0) -> AgentResult:
+        logger.info(f"[{self.agent_id}] 开始执行研究任务")
+        
+        try:
+            # 提取搜索关键词
+            keywords = self.extract_keywords(task_description)
+            
+            # 搜索相关信息
+            all_results = []
+            for keyword in keywords:
+                results = await self.search_tool.search(keyword)
+                all_results.extend(results)
+            
+            structured_data = {
+                "research_topic": task_description,
+                "keywords": keywords,
+                "search_results": all_results,
+                "timestamp": datetime.now().isoformat()
+            }
+            
+            logger.info(f"[{self.agent_id}] 研究完成，找到 {len(all_results)} 条信息")
+            
+	    # 返回成功
+            return AgentResult(
+                success=True,
+                data=structured_data,
+                agent_type=AgentType.RESEARCH
+            )
+        
+        except Exception as e:
+            error_msg = f"研究代理执行失败: {str(e)}"
+            logger.error(error_msg)
+            
+	    # 执行任务出错，则进行重试
+            if retry_count < 2:  # 一级重试
+                logger.info(f"[{self.agent_id}] 进行第 {retry_count + 1} 次重试")
+                await asyncio.sleep(1)  # 稍微延迟后重试
+                return await self.execute(task_description, retry_count + 1)
+            else: # 重试以后还是失败，则返回相关失败信息 
+                return AgentResult(
+                    success=False,
+                    data={},
+                    error=error_msg,
+                    retry_attempts=retry_count + 1,
+                    agent_type=AgentType.RESEARCH
+                )
+    
+    # 提取关键词	
+    def extract_keywords(self, task_description: str) -> List[str]:
+        # 简单的关键词提取逻辑，这里简化举个例子
+        if "AI Agent" in task_description:
+            return ["AI Agent", "人工智能", "智能代理"]
+        elif "机器学习" in task_description:
+            return ["机器学习", "深度学习", "算法"]
+        else:
+            return ["通用主题"]
+
+# 撰写代理
+class WritingAgent:
+    def __init__(self, agent_id: str = "writing_agent_1"):
+        self.agent_id = agent_id
+    
+    # 执行生成文章的函数
+    async def execute(self, research_data: Dict[str, Any], style: str = "technical", length: str = "medium", retry_count: int = 0) -> AgentResult:
+        logger.info(f"[{self.agent_id}] 开始撰写文章")
+        
+        try:
+            # 基于研究数据生成文章
+            topic = research_data.get("research_topic", "通用主题")
+            search_results = research_data.get("search_results", [])
+            
+            # 模拟文章生成
+            article_content = self.generate_article(topic, search_results, style, length)
+            
+            article_data = {
+                "topic": topic,
+                "content": article_content,
+                "style": style,
+                "length": length,
+                "references": search_results,
+                "timestamp": datetime.now().isoformat()
+            }
+            
+            logger.info(f"[{self.agent_id}] 文章撰写完成，字数: {len(article_content)}")
+            
+	    # 返回成功
+            return AgentResult(
+                success=True,
+                data=article_data,
+                agent_type=AgentType.WRITING
+            )
+        
+        except Exception as e:
+            error_msg = f"撰写代理执行失败: {str(e)}"
+            logger.error(error_msg)
+            
+	    # 执行任务出错，则进行重试
+            if retry_count < 2:  # 一级重试
+                logger.info(f"[{self.agent_id}] 进行第 {retry_count + 1} 次重试")
+                await asyncio.sleep(1)
+                return await self.execute(research_data, style, length, retry_count + 1)
+            else: # 重试以后还是失败，则返回相关失败信息
+                return AgentResult(
+                    success=False,
+                    data={},
+                    error=error_msg,
+                    retry_attempts=retry_count + 1,
+                    agent_type=AgentType.WRITING
+                )
+    
+    # 生成文章内容
+    def generate_article(self, topic: str, references: List[str], style: str, length: str) -> str:
+        title = f"关于{topic}的深度分析"
+        
+        intro = f"本文将深入探讨{topic}的相关概念、发展历程及其在现代技术中的应用。\n\n"
+        
+        body_parts = []
+        for i, ref in enumerate(references):
+            body_parts.append(f"要点{i+1}: {ref}\n")
+        
+        conclusion = f"\n综上所述，{topic}作为一项重要的技术，在未来将继续发挥重要作用。"
+        
+        full_content = f"# {title}\n\n{intro}" + "".join(body_parts) + conclusion
+        
+        # 根据长度要求调整
+        if length == "short":
+            return full_content[:500]
+        elif length == "long":
+            extended = full_content
+            for i in range(3):  # 扩展内容
+                extended += f"\n\n扩展内容段落 {i+1}: 进一步阐述{topic}的重要性。"
+            return extended
+        else:  # medium
+            return full_content
+
+# 审核代理
+class ReviewAgent:    
+    def __init__(self, agent_id: str = "review_agent_1"):
+        self.agent_id = agent_id
+    
+    # 执行审核操作
+    async def execute(self, article_data: Dict[str, Any], retry_count: int = 0) -> AgentResult:
+        logger.info(f"[{self.agent_id}] 开始审核文章")        
+        try:
+            content = article_data.get("content", "")
+            references = article_data.get("references", [])
+            
+            # 执行审核检查
+            issues = self.check_quality(content, references)
+            
+            review_data = {
+                "original_article": article_data,
+                "issues_found": issues,
+                "quality_score": self.calculate_quality_score(issues),
+                "recommendations": self.generate_recommendations(issues),
+                "timestamp": datetime.now().isoformat()
+            }
+            
+            logger.info(f"[{self.agent_id}] 审核完成，发现 {len(issues)} 个问题")
+            
+	    # 返回成功
+            return AgentResult(
+                success=True,
+                data=review_data,
+                agent_type=AgentType.REVIEW
+            )
+        
+        except Exception as e:
+            error_msg = f"审核代理执行失败: {str(e)}"
+            logger.error(error_msg)
+            
+	    # 执行任务出错，则进行重试
+            if retry_count < 2:  # 一级重试
+                logger.info(f"[{self.agent_id}] 进行第 {retry_count + 1} 次重试")
+                await asyncio.sleep(1)
+                return await self.execute(article_data, retry_count + 1)
+            else:
+                # 二级重试：切换到备用审核代理
+                if retry_count == 2:
+                    logger.info(f"[{self.agent_id}] 切换到备用审核代理")
+                    backup_agent = BackupReviewAgent("backup_review_agent")
+                    return await backup_agent.execute(article_data)
+                else: # 重试以后还是失败，则返回相关失败信息 
+                    return AgentResult(
+                        success=False,
+                        data={},
+                        error=error_msg,
+                        retry_attempts=retry_count + 1,
+                        agent_type=AgentType.REVIEW
+                    )
+
+    # 检查文章质量 	
+    def check_quality(self, content: str, references: List[str]) -> List[Dict[str, str]]:
+        issues = []
+        
+        # 检查内容长度
+        if len(content) < 200:
+            issues.append({
+                "type": "content_length",
+                "severity": "high",
+                "description": "文章内容过短，建议扩充内容",
+                "suggestion": "增加更多详细分析和实例"
+            })
+        
+        # 检查参考文献数量
+        if len(references) < 3:
+            issues.append({
+                "type": "references",
+                "severity": "medium",
+                "description": "参考文献数量不足",
+                "suggestion": "增加更多权威参考资料"
+            })
+        
+        # 检查逻辑连贯性（简单检查）
+        if "但是" not in content and "然而" not in content:
+            issues.append({
+                "type": "coherence",
+                "severity": "low",
+                "description": "缺少转折词汇，可能影响逻辑连贯性",
+                "suggestion": "适当添加转折词汇增强逻辑性"
+            })
+        
+        return issues
+    
+    # 计算质量分数
+    def calculate_quality_score(self, issues: List[Dict[str, str]]) -> float:
+        base_score = 100
+        severity_weights = {"high": 10, "medium": 5, "low": 2}
+        
+        for issue in issues:
+            base_score -= severity_weights.get(issue["severity"], 1)
+        
+        return max(base_score, 0)
+    
+    # 生成修改建议
+    def generate_recommendations(self, issues: List[Dict[str, str]]) -> List[str]:
+        recommendations = []
+        for issue in issues:
+            recommendations.append(issue["suggestion"])
+        return recommendations
+
+# 备用审核代理
+class BackupReviewAgent(ReviewAgent):
+    def __init__(self, agent_id: str = "backup_review_agent"):
+        super().__init__(agent_id)
+    
+    async def execute(self, article_data: Dict[str, Any]) -> AgentResult:
+        logger.info(f"[{self.agent_id}] 执行备用审核")
+        
+        # 使用更严格的审核标准
+        content = article_data.get("content", "")
+        references = article_data.get("references", [])
+        
+        issues = self.strict_check_quality(content, references)
+        
+        review_data = {
+            "original_article": article_data,
+            "issues_found": issues,
+            "quality_score": self.calculate_quality_score(issues),
+            "recommendations": self.generate_recommendations(issues),
+            "timestamp": datetime.now().isoformat(),
+            "executed_by": "backup_agent"
+        }
+        
+	# 返回成功
+        return AgentResult(
+            success=True,
+            data=review_data,
+            agent_type=AgentType.REVIEW
+        )
+    
+    # 更严格的质量检查 	
+    def strict_check_quality(self, content: str, references: List[str]) -> List[Dict[str, str]]:
+        issues = []
+        
+        # 原有检查
+        issues.extend(super().check_quality(content, references))
+        
+        # 额外的严格检查
+        if "AI Agent" in content and "定义" not in content:
+            issues.append({
+                "type": "definition_missing",
+                "severity": "high",
+                "description": "缺少核心概念定义",
+                "suggestion": "在开头部分明确定义AI Agent的概念"
+            })
+        
+        return issues
+
+# 润色代理
+class PolishingAgent:    
+    def __init__(self, agent_id: str = "polishing_agent_1"):
+        self.agent_id = agent_id
+    
+    # 执行润色过程
+    async def execute(self, review_data: Dict[str, Any], retry_count: int = 0) -> AgentResult:
+        logger.info(f"[{self.agent_id}] 开始润色文章")
+        
+        try:
+            original_article = review_data.get("original_article", {})
+            recommendations = review_data.get("recommendations", [])
+            
+            polished_content = self.polish_content(original_article.get("content", ""), recommendations)
+            
+            final_article = {
+                **original_article,
+                "polished_content": polished_content,
+                "revision_history": [original_article.get("content", "")],
+                "improvements_made": recommendations,
+                "timestamp": datetime.now().isoformat()
+            }
+            
+            logger.info(f"[{self.agent_id}] 文章润色完成")
+            
+	    # 返回成功
+            return AgentResult(
+                success=True,
+                data=final_article,
+                agent_type=AgentType.POLISHING
+            )
+        
+        except Exception as e:
+            error_msg = f"润色代理执行失败: {str(e)}"
+            logger.error(error_msg)
+
+	    # 执行任务出错，则进行重试            
+            if retry_count < 2:  # 一级重试
+                logger.info(f"[{self.agent_id}] 进行第 {retry_count + 1} 次重试")
+                await asyncio.sleep(1)
+                return await self.execute(review_data, retry_count + 1)
+            else: # 重试以后还是失败，则返回相关失败信息  
+                return AgentResult(
+                    success=False,
+                    data={},
+                    error=error_msg,
+                    retry_attempts=retry_count + 1,
+                    agent_type=AgentType.POLISHING
+                )
+    
+    # 润色内容	
+    def polish_content(self, content: str, recommendations: List[str]) -> str:
+        polished = content
+        
+        # 简单的润色操作
+        for rec in recommendations:
+            if "增加更多详细分析" in rec:
+                polished += "\n\n进一步分析：考虑到技术发展的趋势..."
+            elif "增加权威参考资料" in rec:
+                polished += "\n\n参考文献：[此处应添加权威参考资料]"
+            elif "增强逻辑性" in rec:
+                polished = polished.replace("此外", "然而，除此之外").replace("还有", "而且")
+        
+        # 修正一些常见的语言问题
+        polished = polished.replace("的的", "的").replace("了了", "了")
+        
+        return polished
+
+# 主系统类 - MCP多代理文章写作系统
+class ArticleWritingMCPSystem:    
+    # 初始化，创建各类Agent 
+    def __init__(self):
+        self.research_agent = ResearchAgent()
+        self.writing_agent = WritingAgent()
+        self.review_agent = ReviewAgent()
+        self.polishing_agent = PolishingAgent()
+        self.collaboration_logs = {}
+    
+    # 主执行流程 	
+    async def write_article(self, user_task: str, style: str = "technical", length: str = "medium") -> Dict[str, Any]:        
+        task_id = f"task_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{random.randint(1000, 9999)}"
+        collaboration_log = CollaborationLog(task_id=task_id)
+        
+        logger.info(f"开始处理任务: {user_task}")
+        
+        try:
+            # 步骤1: 研究文章该怎么写
+            step1_msg = f"步骤1: 研究代理开始收集关于 '{user_task}' 的信息"
+            logger.info(step1_msg)
+            collaboration_log.steps.append({
+                "step": 1,
+                "agent": "research",
+                "action": "research",
+                "description": step1_msg,
+                "timestamp": datetime.now().isoformat()
+            })
+            
+	    research_result = await self.research_agent.execute(user_task)
+            
+	    # 如果研究文章过程中出现了问题，则记录日志并返回失败
+            if not research_result.success:
+                collaboration_log.error_log.append({
+                    "step": 1,
+                    "error": research_result.error,
+                    "retry_attempts": research_result.retry_attempts,
+                    "timestamp": datetime.now().isoformat()
+                })
+                return self.create_error_result(user_task, collaboration_log, research_result.error)
+            
+            # 步骤2: 撰写文章
+            step2_msg = f"步骤2: 撰写代理开始生成文章，风格: {style}, 长度: {length}"
+            logger.info(step2_msg)
+            collaboration_log.steps.append({
+                "step": 2,
+                "agent": "writing",
+                "action": "write",
+                "description": step2_msg,
+                "timestamp": datetime.now().isoformat()
+            })
+            
+            writing_result = await self.writing_agent.execute(
+                research_result.data, 
+                style=style, 
+                length=length
+            )
+            
+	    # 如果撰写文章过程中出现了问题，则记录日志并返回失败
+            if not writing_result.success:
+                collaboration_log.error_log.append({
+                    "step": 2,
+                    "error": writing_result.error,
+                    "retry_attempts": writing_result.retry_attempts,
+                    "timestamp": datetime.now().isoformat()
+                })
+                return self.create_error_result(user_task, collaboration_log, writing_result.error)
+            
+            # 步骤3: 审核文章
+            step3_msg = "步骤3: 审核代理开始检查文章质量"
+            logger.info(step3_msg)
+            collaboration_log.steps.append({
+                "step": 3,
+                "agent": "review",
+                "action": "review",
+                "description": step3_msg,
+                "timestamp": datetime.now().isoformat()
+            })
+            
+            review_result = await self.review_agent.execute(writing_result.data)
+            
+	    # 如果审核文章过程中出现了问题，则记录日志并返回失败
+            if not review_result.success:
+                collaboration_log.error_log.append({
+                    "step": 3,
+                    "error": review_result.error,
+                    "retry_attempts": review_result.retry_attempts,
+                    "timestamp": datetime.now().isoformat()
+                })
+                return self.create_error_result(user_task, collaboration_log, review_result.error)
+            
+            # 步骤4: 润色文章
+            step4_msg = "步骤4: 润色代理开始优化文章"
+            logger.info(step4_msg)
+            collaboration_log.steps.append({
+                "step": 4,
+                "agent": "polishing",
+                "action": "polish",
+                "description": step4_msg,
+                "timestamp": datetime.now().isoformat()
+            })
+            
+            polishing_result = await self.polishing_agent.execute(review_result.data)
+            
+	    # 如果润色文章过程中出现了问题，则记录日志并返回失败
+            if not polishing_result.success:
+                collaboration_log.error_log.append({
+                    "step": 4,
+                    "error": polishing_result.error,
+                    "retry_attempts": polishing_result.retry_attempts,
+                    "timestamp": datetime.now().isoformat()
+                })
+                return self.create_error_result(user_task, collaboration_log, polishing_result.error)
+            
+            # 成功完成
+            final_result = {
+                "task_id": task_id,
+                "original_request": user_task,
+                "final_article": polishing_result.data["polished_content"],
+                "collaboration_log": collaboration_log,
+                "success": True,
+                "completion_time": datetime.now().isoformat()
+            }
+            
+            self.collaboration_logs[task_id] = collaboration_log
+            logger.info(f"任务完成，ID: {task_id}")
+            
+            return final_result
+            
+        except Exception as e:
+	    # 执行出错，则记录日志 	
+            error_msg = f"系统执行过程中发生错误: {str(e)}"
+            logger.error(error_msg)
+            collaboration_log.error_log.append({
+                "step": "system",
+                "error": error_msg,
+                "timestamp": datetime.now().isoformat()
+            })
+            return self.create_error_result(user_task, collaboration_log, error_msg)
+    
+    # """创建错误结果""" 	
+    def create_error_result(self, user_task: str, collaboration_log: CollaborationLog, error: str) -> Dict[str, Any]:
+        return {
+            "task_id": collaboration_log.task_id,
+            "original_request": user_task,
+            "final_article": "文章生成失败",
+            "collaboration_log": collaboration_log,
+            "success": False,
+            "error": error,
+            "completion_time": datetime.now().isoformat()
+        }
+
+# 显示生成文章生成过程中的协作结果
+def display_collaboration_result(result: Dict[str, Any]):
+    print("\n" + "="*60)
+    print("文章写作任务完成报告!")
+    print("="*60)
+    
+    print(f"任务ID: {result['task_id']}")
+    print(f"原始请求: {result['original_request']}")
+    print(f"完成时间: {result['completion_time']}")
+    print(f"成功状态: {'成功' if result['success'] else '❌ 失败'}")
+    
+    if not result['success']:
+        print(f"错误信息: {result['error']}")
+        return
+    
+    print("\n 协作流程:")
+    for step in result['collaboration_log'].steps:
+        print(f"  {step['step']}. [{step['agent']}] {step['description']}")
+    
+    if result['collaboration_log'].error_log:
+        print("\n  异常处理日志:")
+        for error in result['collaboration_log'].error_log:
+            print(f"  - 步骤 {error.get('step', 'unknown')}: {error['error']}")
+            if 'retry_attempts' in error:
+                print(f"    重试次数: {error['retry_attempts']}")
+    
+    print("\n 最终文章:")
+    print("-" * 40)
+    print(result['final_article'])
+    print("-" * 40)
+
+# 主函数
+async def main():
+    print("启动 MCP 多代理文章写作系统...")
+    
+    # 创建系统实例
+    system = ArticleWritingMCPSystem()
+    
+    # 示例任务
+    user_tasks = [
+        "帮我写一篇关于 AI Agent 的文章",
+        "帮我写一篇深度学习技术原理的分析"
+    ]
+    
+    # 轮询执行任务
+    for i, task in enumerate(user_tasks):
+        print(f"\n 执行任务 {i+1}: {task}")
+        result = await system.write_article(task, style="technical", length="medium")
+
+	# 显示任务执行结果
+        display_collaboration_result(result)
+        
+        # 任务间隔一段时间，执行下一个任务
+        if i < len(user_tasks) - 1:
+            print("\n 准备执行下一个任务...")
+            await asyncio.sleep(2)
+
+if __name__ == "__main__":
+    asyncio.run(main())
