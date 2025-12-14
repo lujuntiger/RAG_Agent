@@ -1,0 +1,469 @@
+请使用python实现如下需求：
+
+阶段一：基础对话系统搭建
+使用 LangChain 构建基础 Chain：Prompt → LLM → OutputParser
+用户说“我昨天下的单”，系统能结合当前时间推断“昨天”的具体日期
+
+阶段二：多轮对话与工具调用
+实现“订单查询”“退款申请”等多轮交互流程，支持工具自动调用。使用 LangGraph 构建以下流程：
+
+用户说“查订单” →追问“请提供订单号”
+收到订单号后→调用 query_order(order_id) 工具
+返回订单状态与物流信息
+
+阶段三：热更新与生产部署
+实现模型与插件的热更新，完成系统部署与监控。包括：
+1、模型热更新
+2、插件热重载
+3、暴露健康检查接口 /health
+4、编写自动化测试脚本 - 测试“发票开具”插件的功能正确性 - 验证热更新后旧会话不受影响
+
+import asyncio
+from datetime import datetime, timedelta
+from typing import Dict, Any, List
+import json
+from langchain_core.tools import tool
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_openai import ChatOpenAI
+from langgraph.graph import StateGraph, END
+from langchain.output_parsers import PydanticOutputParser
+from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, BackgroundTasks
+from pydantic import BaseModel as PydanticBaseModel
+import threading
+import time
+import inspect
+import importlib.util
+from unittest.mock import Mock
+import pytest
+
+# ============== 基础数据模型 ====================
+# 订单状态
+class OrderStatus(BaseModel):
+    order_id: str = Field(description="订单ID")
+    status: str = Field(description="订单状态")
+    tracking_number: str = Field(description="物流单号")
+    delivery_status: str = Field(description="配送状态")
+
+# 请求开具发票
+class InvoiceRequest(BaseModel):
+    order_id: str = Field(description="订单ID")
+    invoice_type: str = Field(description="发票类型")
+    company_name: str = Field(description="公司名称")
+
+# 当前Session的状态 
+class SessionState(BaseModel):
+    conversation_history: List[Dict[str, str]] = Field(default_factory=list)
+    current_intent: str = Field(default="unknown")
+    pending_action: str = Field(default="")
+    action_params: Dict[str, Any] = Field(default_factory=dict)
+    context: Dict[str, Any] = Field(default_factory=dict)
+
+# ==================== 时间解析工具 ====================
+@tool
+# 解析相对时间表达，如'昨天','前天'等
+def parse_relative_date(input_text: str) -> str:
+    today = datetime.now()
+    
+    if "今天" in input_text:
+        return today.strftime("%Y-%m-%d")
+    elif "昨天" in input_text:
+        return (today - timedelta(days=1)).strftime("%Y-%m-%d")
+    elif "前天" in input_text:
+        return (today - timedelta(days=2)).strftime("%Y-%m-%d")
+    elif "上周" in input_text:
+        return (today - timedelta(weeks=1)).strftime("%Y-%m-%d")
+    else:
+        return today.strftime("%Y-%m-%d")
+
+# ==================== 订单查询工具 ====================
+@tool
+# 查询订单状态
+def query_order(order_id: str) -> OrderStatus:
+    # 模拟数据库查询
+    mock_orders = {
+        "ORD001": {
+            "order_id": "ORD001",
+            "status": "已发货",
+            "tracking_number": "SF123456789",
+            "delivery_status": "运输中"
+        },
+        "ORD002": {
+            "order_id": "ORD002",
+            "status": "待发货",
+            "tracking_number": "",
+            "delivery_status": "仓库备货中"
+        },
+        "ORD003": {
+            "order_id": "ORD003",
+            "status": "已完成",
+            "tracking_number": "YT987654321",
+            "delivery_status": "已签收"
+        }
+    }
+    
+    order_data = mock_orders.get(order_id, {
+        "order_id": order_id,
+        "status": "未找到订单",
+        "tracking_number": "",
+        "delivery_status": "订单不存在"
+    })
+    
+    return OrderStatus(**order_data)
+
+@tool
+# 申请退款
+def apply_refund(order_id: str) -> str:
+    return f"订单 {order_id} 的退款申请已提交，请等待审核"
+
+@tool
+# 开具发票
+def issue_invoice(request: InvoiceRequest) -> str:
+    return f"发票已为订单 {request.order_id} 开具，抬头：{request.company_name}"
+
+# ==================== 插件管理系统 ====================
+class PluginManager:
+    def __init__(self):
+        self.plugins = {}
+        self.tools = {}
+        self.load_default_tools()
+    
+    # 加载默认工具
+    def load_default_tools(self):
+        tools = [parse_relative_date, query_order, apply_refund, issue_invoice]
+        for tool_func in tools:
+            self.register_tool(tool_func)
+    
+    # 注册工具
+    def register_tool(self, tool_func):
+        tool_name = tool_func.__name__
+        self.tools[tool_name] = tool_func
+        self.plugins[tool_name] = {
+            'function': tool_func,
+            'signature': inspect.signature(tool_func)
+        }
+    
+    # 热重载插件
+    def reload_plugin(self, plugin_path: str):
+        spec = importlib.util.spec_from_file_location("plugin_module", plugin_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        
+        # 查找新的工具函数
+        for attr_name in dir(module):
+            attr = getattr(module, attr_name)
+            if hasattr(attr, '__name__') and hasattr(attr, 'run'):
+                self.register_tool(attr)
+    # 获取工具
+    def get_tool(self, tool_name: str):
+        return self.tools.get(tool_name)
+
+# ======== 会话管理器 ==============
+class ConversationManager:
+    def __init__(self):
+        self.sessions = {}
+        self.plugin_manager = PluginManager()
+        self.llm = ChatOpenAI(model="gpt-3.5-turbo", temperature=0.1)
+    
+    # 获取或创建会话	
+    def get_session(self, session_id: str) -> SessionState:
+        if session_id not in self.sessions:
+            self.sessions[session_id] = SessionState()
+        return self.sessions[session_id]
+    
+    # 更新会话状态 	
+    def update_session(self, session_id: str, state: SessionState):
+        self.sessions[session_id] = state
+    
+    # 处理消息的主入口
+    def process_message(self, session_id: str, message: str) -> Dict[str, Any]:
+        session_state = self.get_session(session_id)
+        
+        # 更新对话历史
+        session_state.conversation_history.append({"role": "user", "content": message})
+        
+        # 使用LangGraph处理消息
+        result = self.run_conversation_graph(session_state, message)
+        
+        # 更新会话状态
+        session_state.conversation_history.append({"role": "assistant", "content": result['response']})
+        self.update_session(session_id, session_state)
+        
+        return result
+    
+    # 运行对话图
+    def run_conversation_graph(self, state: SessionState, user_input: str) -> Dict[str, Any]:
+        # 构建图
+        workflow = StateGraph(SessionState)
+        
+        # 添加节点
+        workflow.add_node("intent_detection", self.intent_detection_node)
+        workflow.add_node("order_query", self.order_query_node)
+        workflow.add_node("refund_process", self.refund_process_node)
+        workflow.add_node("invoice_process", self.invoice_process_node)
+        workflow.add_node("default_response", self.default_response_node)
+        
+        # 设置入口点
+        workflow.set_entry_point("intent_detection")
+        
+        # 添加条件边
+        workflow.add_conditional_edges(
+            "intent_detection",
+            self.route_by_intent,
+            {
+                "order_query": "order_query",
+                "refund_request": "refund_process",
+                "invoice_request": "invoice_process",
+                "default": "default_response"
+            }
+        )
+        
+        # 添加普通边
+        workflow.add_edge("order_query", END)
+        workflow.add_edge("refund_process", END)
+        workflow.add_edge("invoice_process", END)
+        workflow.add_edge("default_response", END)
+        
+        # 编译图
+        app = workflow.compile()
+        
+        # 运行图
+        result = app.invoke(state.model_copy(update={"context": {"user_input": user_input}}))
+        
+        return {
+            "response": result.conversation_history[-1]["content"] if result.conversation_history else "抱歉，我没有理解您的意思",
+            "state": result
+        }
+    
+    # 意图检测节点	
+    def intent_detection_node(self, state: SessionState) -> SessionState:
+        """意图检测节点"""
+        user_input = state.context.get("user_input", "")
+        
+        # 简单的关键词匹配（实际应用中应使用更复杂的NLU）
+        if any(keyword in user_input for keyword in ["订单", "查订单", "订单号", "我的订单"]):
+            state.current_intent = "order_query"
+        elif any(keyword in user_input for keyword in ["退款", "退钱", "退货款"]):
+            state.current_intent = "refund_request"
+        elif any(keyword in user_input for keyword in ["发票", "开票", "开具发票"]):
+            state.current_intent = "invoice_request"
+        else:
+            state.current_intent = "default"
+        
+        return state
+    
+    # 根据意图路由	
+    def route_by_intent(self, state: SessionState) -> str:
+        
+        intent_map = {
+            "order_query": "order_query",
+            "refund_request": "refund_process", 
+            "invoice_request": "invoice_process"
+        }
+        return intent_map.get(state.current_intent, "default")
+    
+    # 订单查询节点	
+    def order_query_node(self, state: SessionState) -> SessionState:
+        user_input = state.context.get("user_input", "")
+        
+        # 检查是否包含订单号
+        import re
+        order_id_match = re.search(r'(ORD\d+)', user_input)
+        
+        if order_id_match:
+            order_id = order_id_match.group(1)
+            # 调用查询工具
+            tool_result = query_order(order_id)
+            response = f"订单 {order_id} 的状态是：{tool_result.status}，物流单号：{tool_result.tracking_number}，配送状态：{tool_result.delivery_status}"
+        else:
+            response = "请提供订单号，格式如 ORD123456"
+        
+        state.conversation_history.append({"role": "assistant", "content": response})
+        return state
+    
+    # 退款处理节点	
+    def refund_process_node(self, state: SessionState) -> SessionState:
+        user_input = state.context.get("user_input", "")
+        
+        import re
+        order_id_match = re.search(r'(ORD\d+)', user_input)
+        
+        if order_id_match:
+            order_id = order_id_match.group(1)
+            # 调用退款工具
+            response = apply_refund(order_id)
+        else:
+            response = "请提供要退款的订单号，格式如 ORD123456"
+        
+        state.conversation_history.append({"role": "assistant", "content": response})
+        return state
+    
+    # 发票处理节点
+    def invoice_process_node(self, state: SessionState) -> SessionState:
+        user_input = state.context.get("user_input", "")
+        
+        # 简化的发票请求解析
+        import re
+        order_id_match = re.search(r'(ORD\d+)', user_input)
+        
+        if order_id_match:
+            order_id = order_id_match.group(1)
+            # 构造发票请求
+            invoice_req = InvoiceRequest(
+                order_id=order_id,
+                invoice_type="增值税普通发票",
+                company_name="用户公司"
+            )
+            response = issue_invoice(invoice_req)
+        else:
+            response = "请提供订单号以便开具发票，格式如 ORD123456"
+        
+        state.conversation_history.append({"role": "assistant", "content": response})
+        return state
+    
+    # 默认响应节点
+    def default_response_node(self, state: SessionState) -> SessionState:
+        
+        user_input = state.context.get("user_input", "")
+        
+        # 使用LLM生成响应
+        prompt = ChatPromptTemplate.from_messages([
+            ("system", "你是一个客服助手，根据用户的问题提供帮助。"),
+            ("human", "{input}")
+        ])
+        
+        chain = prompt | self.llm
+        response = chain.invoke({"input": user_input})
+        
+        state.conversation_history.append({"role": "assistant", "content": str(response.content)})
+        return state
+
+# ==================== FastAPI应用 ====================
+app = FastAPI(title="LangChain LangGraph对话系统", version="1.0.0")
+
+# 对话管理器
+conversation_manager = ConversationManager()
+
+# 消息请求类
+class MessageRequest(PydanticBaseModel):
+    session_id: str
+    message: str
+
+# 消息回复类
+class MessageResponse(PydanticBaseModel):
+    response: str
+    session_id: str
+    timestamp: str
+
+# 聊天接口
+@app.post("/chat", response_model=MessageResponse)
+async def chat_endpoint(request: MessageRequest):    
+    try:
+        result = conversation_manager.process_message(request.session_id, request.message)
+        return MessageResponse(
+            response=result["response"],
+            session_id=request.session_id,
+            timestamp=datetime.now().isoformat()
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# 健康检查
+@app.get("/health")
+async def health_check():
+    
+    return {
+        "status": "healthy",
+        "timestamp": datetime.now().isoformat(),
+        "active_sessions": len(conversation_manager.sessions)
+    }
+
+# 热重载插件
+@app.post("/reload_plugins")
+async def reload_plugins():
+    try:
+        # 这里可以实现插件热重载逻辑
+        # 由于是示例，我们只是模拟重载过程
+        old_tool_count = len(conversation_manager.plugin_manager.tools)
+        conversation_manager.plugin_manager.load_default_tools()  # 重新加载
+        new_tool_count = len(conversation_manager.plugin_manager.tools)
+        
+        return {
+            "status": "success",
+            "message": f"插件重载完成，工具数量: {old_tool_count} -> {new_tool_count}",
+            "timestamp": datetime.now().isoformat()
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"插件重载失败: {str(e)}")
+
+# ==================== 测试脚本 ====================
+
+# 测试发票插件功能
+def test_invoice_plugin():    
+    # 创建测试数据
+    invoice_req = InvoiceRequest(
+        order_id="ORD001",
+        invoice_type="增值税普通发票", 
+        company_name="测试公司"
+    )
+    
+    # 调用发票工具
+    result = issue_invoice(invoice_req)
+    
+    # 验证结果
+    assert "ORD001" in result
+    assert "测试公司" in result
+    assert "发票已为订单" in result
+    
+    print("发票插件功能测试通过")
+
+# 测试会话隔离 - 验证热更新不影响旧会话
+def test_session_isolation():
+    # 创建两个会话
+    session1_id = "session_1"
+    session2_id = "session_2"
+    
+    # 在两个会话中分别进行对话
+    conversation_manager.process_message(session1_id, "我想查询订单 ORD001")
+    conversation_manager.process_message(session2_id, "我要申请退款 ORD002")
+    
+    # 获取会话状态
+    session1_state = conversation_manager.get_session(session1_id)
+    session2_state = conversation_manager.get_session(session2_id)
+    
+    # 验证会话内容独立
+    assert any("ORD001" in msg["content"] for msg in session1_state.conversation_history)
+    assert any("ORD002" in msg["content"] for msg in session2_state.conversation_history)
+    
+    # 模拟热更新
+    original_session_count = len(conversation_manager.sessions)
+    conversation_manager.plugin_manager.load_default_tools()
+    
+    # 验证会话仍然存在
+    assert len(conversation_manager.sessions) == original_session_count
+    assert session1_id in conversation_manager.sessions
+    assert session2_id in conversation_manager.sessions
+    
+    print("恭喜，会话隔离测试通过!")
+
+def run_tests():
+    """运行所有测试"""
+    print("开始运行测试...")
+    test_invoice_plugin()
+
+    test_session_isolation()
+    print("所有测试通过！")
+
+if __name__ == "__main__":
+    import uvicorn
+    
+    # 在单独线程中运行测试
+    def run_tests_in_thread():
+        time.sleep(2)  # 等待服务器启动
+        run_tests()
+    
+    test_thread = threading.Thread(target=run_tests_in_thread)
+    test_thread.start()
+    
+    # 启动服务器
+    uvicorn.run(app, host="0.0.0.0", port=8000)
