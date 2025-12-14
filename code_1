@@ -1,0 +1,281 @@
+from llama_index.core import VectorStoreIndex, SimpleDirectoryReader, ServiceContext
+from llama_index.vector_stores.milvus import MilvusVectorStore
+from llama_index.embeddings.huggingface import HuggingFaceEmbedding
+from llama_index.llms.openai import OpenAI
+from llama_index.core.node_parser import SemanticSplitterNodeParser
+from fastapi import FastAPI, HTTPException, BackgroundTasks
+from pydantic import BaseModel
+from typing import List, Optional
+import asyncio
+import os
+import logging
+import threading
+import time
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
+
+# 配置日志
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# 定义FAQ文档 
+class FAQDocument:
+    def __init__(self, question: str, answer: str, doc_id: str):
+        self.question = question
+        self.answer = answer
+        self.doc_id = doc_id
+
+# FAQ文档系统索引管理 
+class FAQIndexManager:
+    def __init__(self, collection_name: str = "faq_collection"):
+        # 初始化嵌入模型，假定使用bge-large-en-v1.5
+        self.embed_model = HuggingFaceEmbedding(model_name="BAAI/bge-large-en-v1.5")
+        
+        # 初始化Milvus向量存储
+        self.vector_store = MilvusVectorStore(
+            collection_name=collection_name,
+            dim=1024,  # bge-large-en-v1.5的维度
+            overwrite=True
+        )
+        
+        # 初始化语义分割器
+        self.node_parser = SemanticSplitterNodeParser(
+            buffer_size=1,
+            breakpoint_percentile_threshold=95,
+            embed_model=self.embed_model
+        )
+        
+        # 初始化上下文服务
+        self.service_context = ServiceContext.from_defaults(
+            embed_model=self.embed_model,
+            node_parser=self.node_parser
+        )
+        
+        # 初始化索引
+        self.index = VectorStoreIndex.from_vector_store(
+            vector_store=self.vector_store,
+            service_context=self.service_context
+        )
+        
+        # 定义文档存储
+        self.documents = {}
+        
+        # 文件监控相关
+        self.observer = None
+        self.monitoring_dir = "./faq_docs"
+    
+    # """添加FAQ文档"""		
+    def add_document(self, faq_doc: FAQDocument):
+        from llama_index.core import Document
+        
+        # 创建文档对象
+        doc = Document(
+            text=f"{faq_doc.question} {faq_doc.answer}",
+            doc_id=faq_doc.doc_id,
+            metadata={
+                "question": faq_doc.question,
+                "answer": faq_doc.answer
+            }
+        )
+        
+        # 添加到索引
+        self.index.insert(doc)
+        
+        # 存储文档信息
+        self.documents[faq_doc.doc_id] = faq_doc
+        logger.info(f"Added document: {faq_doc.doc_id}")
+    
+    # "批量添加FAQ文档"	
+    def batch_add_documents(self, faq_docs: List[FAQDocument]):
+        from llama_index.core import Document
+        
+        docs = []
+        for faq_doc in faq_docs:
+            doc = Document(
+                text=f"{faq_doc.question} {faq_doc.answer}",
+                doc_id=faq_doc.doc_id,
+                metadata={
+                    "question": faq_doc.question,
+                    "answer": faq_doc.answer
+                }
+            )
+            docs.append(doc)
+            self.documents[faq_doc.doc_id] = faq_doc
+        
+        # 批量插入
+        self.index.insert_batch(docs)
+        logger.info(f"Batch added {len(faq_docs)} documents")
+    
+    # 查询最相关的top-k FAQ条目
+    def query(self, question: str, top_k: int = 3) -> List[dict]:
+	# 构造查询引擎
+        query_engine = self.index.as_query_engine(similarity_top_k=top_k)
+	# 执行查询操作
+        response = query_engine.query(question)
+        
+        results = []
+        if hasattr(response, 'source_nodes'):
+            for node in response.source_nodes:
+                metadata = node.node.metadata
+                results.append({
+                    "question": metadata.get("question", ""),
+                    "answer": metadata.get("answer", ""),
+                    "score": node.score if hasattr(node, 'score') else 0.0,
+                    "doc_id": metadata.get("doc_id", "")
+                })
+        
+        return results
+    
+    # "启动文件监控，实现热更新"
+    def start_monitoring(self, directory: str = "./faq_docs"):
+        self.monitoring_dir = directory
+        if not os.path.exists(directory):
+            os.makedirs(directory)
+        
+        class DocFileHandler(FileSystemEventHandler):
+            def __init__(self, index_manager):
+                self.index_manager = index_manager
+            
+	    # 新建文档索引
+            def on_created(self, event):
+                if not event.is_directory and event.src_path.endswith('.txt'):
+                    self.process_file(event.src_path)
+            
+	    # 删除旧文档并重新添加
+            def on_modified(self, event):
+                if not event.is_directory and event.src_path.endswith('.txt'):
+                    
+                    doc_id = os.path.basename(event.src_path).replace('.txt', '')
+                    if doc_id in self.index_manager.documents:
+                        # 这里简化处理，实际应用中可能需要更复杂的更新逻辑
+                        pass
+                    self.process_file(event.src_path)
+            
+	    # 处理数据文件，生成对应的文档向量
+            def process_file(self, file_path):
+                try:
+                    with open(file_path, 'r', encoding='utf-8') as f:
+                        content = f.read().strip()
+                    
+                    # 解析每一行的数据，假定每行是"问题|答案"的格式
+                    lines = content.split('\n')
+                    new_docs = []
+                    for line in lines:
+                        if '|' in line:
+                            parts = line.split('|', 1)
+                            question = parts[0].strip()
+                            answer = parts[1].strip()
+                            doc_id = os.path.basename(file_path).replace('.txt', '') + '_' + str(hash(question))
+                            
+                            new_docs.append(FAQDocument(question, answer, doc_id))
+                    
+		    # 如果有有效文档，则批量增加
+                    if new_docs:
+                        self.index_manager.batch_add_documents(new_docs)
+                        logger.info(f"Updated index with documents from {file_path}")
+                
+                except Exception as e:
+                    logger.error(f"Error processing file {file_path}: {e}")
+        
+        self.observer = Observer()
+        handler = DocFileHandler(self)
+        
+	# 启动监控服务
+	self.observer.schedule(handler, directory, recursive=True)
+        self.observer.start()
+        
+	logger.info(f"Started monitoring directory: {directory}")
+
+    # """停止文件监控"""		
+    def stop_monitoring(self):
+        
+        if self.observer:
+            self.observer.stop()
+            self.observer.join()
+            logger.info("Stopped monitoring")
+
+# 初始化全局索引管理器
+index_manager = FAQIndexManager()
+
+# 初始化FastAPI应用
+app = FastAPI(title="FAQ Retrieval System", version="1.0.0")
+
+# query请求参数
+class QueryRequest(BaseModel):
+    question: str
+    top_k: Optional[int] = 1
+
+# query请求返回信息
+class QueryResponse(BaseModel):
+    question: str
+    answer: str
+    score: float
+    doc_id: str
+
+# 新增document请求 
+class AddDocumentRequest(BaseModel):
+    question: str
+    answer: str
+    doc_id: Optional[str] = None
+
+# 应用启动时初始化
+@app.on_event("startup")
+async def startup_event():
+    # 启动文件监控
+    index_manager.start_monitoring()
+    
+    # 可以先在这里添加一点初始化文档
+    initial_docs = [
+        FAQDocument("如何退货？", "您可以在购买后7天内申请退货，请联系客服获取退货地址。", "return_policy_1"),
+        FAQDocument("如何联系客服？", "您可以通过网站底部的联系方式找到我们的客服电话和邮箱。", "contact_info_1"),
+        FAQDocument("产品保修期多长？", "我们所有产品都享有1年免费保修服务。", "warranty_info_1")
+    ]
+    index_manager.batch_add_documents(initial_docs)
+
+# "应用关闭时清理"
+@app.on_event("shutdown")
+async def shutdown_event():
+    index_manager.stop_monitoring()
+
+# "查询FAQ"
+@app.post("/query", response_model=List[QueryResponse])
+async def query_faq(request: QueryRequest):
+    try:
+        results = index_manager.query(request.question, request.top_k)
+        return [QueryResponse(**result) for result in results]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# "新增FAQ文档"
+@app.post("/add_document")
+async def add_document(request: AddDocumentRequest):
+    try:
+        doc_id = request.doc_id or f"doc_{int(time.time())}"
+        faq_doc = FAQDocument(request.question, request.answer, doc_id)
+        index_manager.add_document(faq_doc)
+        return {"status": "success", "doc_id": doc_id}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# "批量增加FAQ文档"
+@app.post("/batch_add_documents")
+async def batch_add_documents(documents: List[AddDocumentRequest]):
+    try:
+        faq_docs = []
+        for req in documents:
+            doc_id = req.doc_id or f"doc_{int(time.time())}"
+            faq_docs.append(FAQDocument(req.question, req.answer, doc_id))
+        
+        index_manager.batch_add_documents(faq_docs)
+        return {"status": "success", "count": len(faq_docs)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# "健康检查"
+@app.get("/health")
+async def health_check():
+    return {"status": "healthy"}
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
